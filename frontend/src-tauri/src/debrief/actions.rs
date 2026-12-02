@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::store::Prepared;
 
-const IZZY: &str = "mcp__claude_ai_Diagonal_Izzyplan__";
+const IZZY: &str = "mcp__claude_ai_Izzyplan__";
 const M365: &str = "mcp__claude_ai_Microsoft_365__";
 const NOTION: &str = "mcp__claude_ai_Notion__";
 
@@ -23,7 +23,7 @@ pub struct ToolSet {
 /// Destination -> (read-only lookup tools, the one write tool). `none` has no execution.
 pub fn tools_for(destination: &str) -> Option<ToolSet> {
     let (prefix, read, execute): (&str, &[&str], &str) = match destination {
-        "izzyplan-card" => (IZZY, &["izzy_api_lookup", "izzy_api_list_tasks", "izzy_api_get_project"], "izzy_create_task"),
+        "izzyplan-card" => (IZZY, &["project_overview", "projects_index", "users_index", "tasks_index"], "tasks_store"),
         // Email is always a draft: the user sends it from Outlook.
         "email" => (M365, &["search_people"], "outlook_create_draft"),
         "calendar-event" => (M365, &["outlook_calendar_search", "find_meeting_availability", "search_people"], "outlook_create_event"),
@@ -71,6 +71,8 @@ pub fn prepare_prompt(meeting_title: &str, debrief_summary: &str, title: &str, d
          Draft the exact arguments for the tool `{exec}` (load its schema with ToolSearch). You may call these \
          read-only tools to resolve ids, people or projects: {read}. Never call `{exec}` itself.\n\
          {context}\
+         Connectors can still be starting: if ToolSearch finds no matching tool, wait a few seconds and \
+         search once more before giving up.\n\
          If something essential is unknown, choose the safest reasonable value and say so in human_summary.\n\
          Return `tool` = \"{exec}\", `arguments` = the exact JSON arguments, and `human_summary` = a short \
          description in Portuguese of what will happen (who receives it, title/subject, when).",
@@ -80,9 +82,10 @@ pub fn prepare_prompt(meeting_title: &str, debrief_summary: &str, title: &str, d
     )
 }
 
-/// Izzyplan only accepts configured project ids and offers no tool to list them, so a
-/// headless run that has to guess burns its turns on PROJECT_NOT_ALLOWED. The ids live in
-/// the user's own `~/.claude/agents/izzyplan-*.md` files (`project_name:` / `project_id:`).
+/// Izzyplan's `tasks_store` takes a numeric `project_id` and fails outside the projects the
+/// user participates in, so a headless run that guesses burns its turns. The ids a user
+/// actually works with live in their `~/.claude/agents/izzyplan-*.md` files
+/// (`project_name:` / `project_id:`).
 pub fn izzy_projects(agents_dir: &std::path::Path) -> Vec<(String, String)> {
     let Ok(entries) = std::fs::read_dir(agents_dir) else { return vec![] };
     let mut found: Vec<(String, String)> = entries
@@ -109,12 +112,14 @@ pub fn prepare_context(destination: &str, izzy: &[(String, String)]) -> String {
         return String::new();
     }
     if izzy.is_empty() {
-        return "Izzyplan project ids are unknown here: do NOT guess or probe project ids. Put projectId = \"\" in \
+        return "Izzyplan project ids are unknown here: do NOT guess or probe project ids. Put project_id = 0 in \
                 the arguments and say in human_summary that the project must be chosen before confirming.\n".to_string();
     }
     let list = izzy.iter().map(|(n, id)| format!("{n} = {id}")).collect::<Vec<_>>().join("; ");
     format!(
-        "Izzyplan projects you may use (projectId, never guess another): {list}. Pick the one that fits the meeting; \
+        "Izzyplan projects you may use (project_id, an integer; never guess another): {list}. Use `project_overview` \
+         on the chosen id to get member e-mails, stage, category and priority names; pass people as \
+         `responsible_emails` and names as `task_state_name`/`task_category_name`/`task_priority_name`. Pick the one that fits the meeting; \
          if none clearly fits, pick the closest and say so in human_summary. Do not probe other ids.\n"
     )
 }
@@ -136,6 +141,7 @@ pub fn validate_prepared(destination: &str, structured: &Value) -> Result<Prepar
 pub fn execute_prompt(prepared: &Prepared) -> String {
     format!(
         "Call the tool `{}` exactly once with exactly these arguments, unchanged:\n{}\n\
+         If ToolSearch finds no matching tool, wait a few seconds and search once more. \
          Do not call any other tool. Then reply with one line confirming the result, including any id or link it returned.",
         prepared.tool,
         serde_json::to_string(&prepared.arguments).unwrap_or_default()
@@ -272,6 +278,8 @@ mod tests {
             let t = tools_for(dest).unwrap();
             assert!(!t.read.contains(&t.execute), "{dest}: write tool must not be in the read set");
         }
+        // Regression: the connector was renamed (Diagonal_Izzyplan__izzy_* -> Izzyplan__*) and the old name silently matched no tool.
+        assert_eq!(tools_for("izzyplan-card").unwrap().execute, "mcp__claude_ai_Izzyplan__tasks_store");
         assert_eq!(tools_for("email").unwrap().execute, "mcp__claude_ai_Microsoft_365__outlook_create_draft");
         assert!(tools_for("none").is_none());
         assert!(tools_for("rm -rf").is_none());
