@@ -1,7 +1,8 @@
 'use client';
 
 import { useState } from 'react';
-import { AlertTriangle, CheckCircle2, Copy, Loader2, RefreshCw, Sparkles } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Copy, ExternalLink, Loader2, RefreshCw, Sparkles } from 'lucide-react';
+import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import {
@@ -13,6 +14,20 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { DebriefAction, DebriefItem, useDebrief } from '@/hooks/meeting-details/useDebrief';
+
+/** The first https link in a result line, split from the text around it. Only https: the text comes from a model run. */
+function splitLink(text: string): { text: string; url: string | null } {
+  const match = text.match(/https:\/\/[^\s<>"')\]]+[^\s<>"')\].,;:!?]/);
+  if (!match) return { text, url: null };
+  try {
+    const url = new URL(match[0]);
+    if (url.protocol !== 'https:') return { text, url: null };
+    const rest = text.replace(match[0], '').replace(/\(\s*\)/g, '').replace(/\s*[:(]\s*$/, '').replace(/\s{2,}/g, ' ').trim();
+    return { text: rest, url: url.href };
+  } catch {
+    return { text, url: null };
+  }
+}
 
 const DESTINATION_LABEL: Record<string, string> = {
   'izzyplan-card': 'Izzyplan card',
@@ -83,11 +98,27 @@ function ActionCard({
 
       {action.error && <div className="text-xs text-red-600 dark:text-red-400">{action.error}</div>}
 
-      {action.state === 'executed' && (
-        <div className="flex items-center gap-1 text-xs text-green-700 dark:text-green-300">
-          <CheckCircle2 className="h-3.5 w-3.5" /> Done{action.outcome?.result ? `: ${action.outcome.result}` : ''}
-        </div>
-      )}
+      {action.state === 'executed' && (() => {
+        const { text, url } = splitLink(action.outcome?.result ?? '');
+        return (
+          <div className="flex flex-wrap items-center gap-2 text-xs text-green-700 dark:text-green-300">
+            <span className="flex items-center gap-1">
+              <CheckCircle2 className="h-3.5 w-3.5" /> Done{text ? `: ${text}` : ''}
+            </span>
+            {url && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-6 gap-1 px-2 text-xs"
+                title={url}
+                onClick={() => invoke('open_external_url', { url }).catch((e) => toast.error(`Could not open the link: ${e}`))}
+              >
+                <ExternalLink className="h-3 w-3" /> Open in {new URL(url).hostname}
+              </Button>
+            )}
+          </div>
+        );
+      })()}
       {(action.state === 'executed_with_diff' || action.state === 'unknown') && (
         <details className="text-xs text-amber-700 dark:text-amber-300">
           <summary className="flex cursor-pointer items-center gap-1">
